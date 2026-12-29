@@ -3,6 +3,7 @@ import {
   Calendar,
   Cloud,
   KeyRound,
+  LogOut,
   Palette,
   Plus,
   Search,
@@ -14,6 +15,7 @@ import {
 import {
   Activity,
   AppView,
+  AuthUser,
   AvatarStyle,
   CalendarSpace,
   MilestoneItem,
@@ -23,6 +25,7 @@ import {
 import { formatDateISO, getColorMeta } from './data/presets';
 import {
   addMemberToSpace,
+  consumePendingJoinCode,
   createActivity,
   createGroupSpace,
   createMilestone,
@@ -31,11 +34,15 @@ import {
   deleteMilestone,
   fetchSpaceBundle,
   fetchUserSpaces,
+  getCurrentAuthUser,
   getRememberedMemberId,
   isSupabaseConfigured,
   joinGroupByCode,
+  onAuthStateChanged,
   rememberMemberId,
   removeMemberFromSpace,
+  savePendingJoinCode,
+  signOutAccount,
   subscribeToSpaceRealtime,
   updateActivity,
   updateMemberInSpace,
@@ -49,6 +56,7 @@ import { MilestoneBoard } from './components/MilestoneBoard';
 import { TeamOverview } from './components/TeamOverview';
 import { SupabaseGuideModal } from './components/SupabaseGuideModal';
 import { CreateGroupModal, InviteJoinModal } from './components/SpaceModals';
+import { AuthScreen } from './components/AuthScreen';
 import {
   HeroCalendarIllustration,
   MemberAvatar,
@@ -74,6 +82,11 @@ export function App() {
   const today = useMemo(() => new Date(), []);
   const [theme, setTheme] = useState<ThemeId>('sky');
   const [view, setView] = useState<AppView>('calendar');
+
+  // Auth state (active when Supabase is configured)
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [pendingJoinBanner, setPendingJoinBanner] = useState<string | null>(null);
 
   const [spaces, setSpaces] = useState<CalendarSpace[]>([]);
   const [activeSpaceId, setActiveSpaceId] = useState<string>('');
@@ -115,46 +128,104 @@ export function App() {
     [spaces, activeSpaceId]
   );
 
+  // Capture ?join=CODE immediately (even before Google OAuth redirect!)
   useEffect(() => {
-    fetchUserSpaces().then((loadedSpaces) => {
-      setSpaces(loadedSpaces);
-      if (loadedSpaces.length > 0) {
-        setActiveSpaceId((prev) => prev || loadedSpaces[0].id);
-      }
-    });
-
     const params = new URLSearchParams(window.location.search);
     const joinParam = params.get('join');
     if (joinParam) {
-      setPrefillJoinCode(joinParam.toUpperCase());
-      setInviteTab('join');
-      setInviteModalOpen(true);
+      const clean = joinParam.trim().toUpperCase();
+      savePendingJoinCode(clean);
+      setPendingJoinBanner(clean);
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, []);
 
-  const loadBundle = useCallback(async (spaceId: string) => {
-    const bundle = await fetchSpaceBundle(spaceId);
-    setMembers(bundle.members);
-    setActivities(bundle.activities);
-    setMilestones(bundle.milestones);
+  // Subscribe to Supabase Auth session
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setAuthReady(true);
+      return;
+    }
 
-    const remembered = getRememberedMemberId(spaceId);
-    const validRemembered = bundle.members.find((m) => m.id === remembered);
-    setActiveMemberId(validRemembered?.id ?? bundle.members[0]?.id ?? '');
+    let mounted = true;
+    getCurrentAuthUser().then((user) => {
+      if (!mounted) return;
+      setAuthUser(user);
+      setAuthReady(true);
+    });
+
+    const unsub = onAuthStateChanged((user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (!user) {
+        setSpaces([]);
+        setActiveSpaceId('');
+        setMembers([]);
+        setActivities([]);
+        setMilestones([]);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      unsub();
+    };
   }, []);
+
+  // Load user spaces once authenticated (or immediately in local mode)
+  useEffect(() => {
+    if (!authReady) return;
+    if (isSupabaseConfigured && !authUser) return;
+
+    fetchUserSpaces(authUser).then((loadedSpaces) => {
+      setSpaces(loadedSpaces);
+      if (loadedSpaces.length > 0) {
+        setActiveSpaceId((prev) =>
+          loadedSpaces.some((s) => s.id === prev) ? prev : loadedSpaces[0].id
+        );
+      }
+
+      // If user arrived via invite link before/after login, open Join modal automatically!
+      const pendingCode = consumePendingJoinCode();
+      if (pendingCode) {
+        setPendingJoinBanner(null);
+        setPrefillJoinCode(pendingCode);
+        setInviteTab('join');
+        setInviteModalOpen(true);
+      }
+    });
+  }, [authReady, authUser]);
+
+  const loadBundle = useCallback(
+    async (spaceId: string) => {
+      const bundle = await fetchSpaceBundle(spaceId);
+      setMembers(bundle.members);
+      setActivities(bundle.activities);
+      setMilestones(bundle.milestones);
+
+      // Prefer matching logged-in user_id first, then remembered member, then first member
+      const byAuth = authUser
+        ? bundle.members.find((m) => m.user_id === authUser.id)
+        : undefined;
+      const remembered = getRememberedMemberId(spaceId);
+      const validRemembered = bundle.members.find((m) => m.id === remembered);
+      setActiveMemberId(byAuth?.id ?? validRemembered?.id ?? bundle.members[0]?.id ?? '');
+    },
+    [authUser]
+  );
 
   useEffect(() => {
     if (!activeSpaceId) return;
+    if (isSupabaseConfigured && !authUser) return;
     setMemberFilter('all');
     loadBundle(activeSpaceId);
 
     const unsub = subscribeToSpaceRealtime(activeSpaceId, () => {
-      fetchUserSpaces().then(setSpaces);
+      fetchUserSpaces(authUser).then(setSpaces);
       loadBundle(activeSpaceId);
     });
     return unsub;
-  }, [activeSpaceId, loadBundle]);
+  }, [activeSpaceId, authUser, loadBundle]);
 
   const filteredActivities = useMemo(() => {
     return activities.filter((act) => {
@@ -251,7 +322,7 @@ export function App() {
   };
 
   const handleCreateGroup = async (payload: CreateGroupPayload) => {
-    const { space, creatorMember } = await createGroupSpace(payload);
+    const { space, creatorMember } = await createGroupSpace(payload, authUser);
     setSpaces((prev) => [...prev, space]);
     setActiveSpaceId(space.id);
     setActiveMemberId(creatorMember.id);
@@ -267,6 +338,7 @@ export function App() {
     if (!activeSpace) return;
     const added = await addMemberToSpace({
       space_id: activeSpace.id,
+      user_id: null,
       name: data.name,
       avatar: data.avatar,
       color: data.color,
@@ -285,7 +357,7 @@ export function App() {
     avatar: AvatarStyle;
     color: string;
   }) => {
-    const { space, member } = await joinGroupByCode(data);
+    const { space, member } = await joinGroupByCode(data, authUser);
     setSpaces((prev) =>
       prev.some((s) => s.id === space.id) ? prev : [...prev, space]
     );
@@ -382,8 +454,29 @@ export function App() {
     showToast('Tahap target dihapus');
   };
 
+  const handleSignOut = async () => {
+    await signOutAccount();
+    showToast('Kamu telah keluar dari akun');
+  };
+
+  // Gate: loading auth
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#EEF3FF] text-slate-600 text-sm font-semibold">
+        Memeriksa sesi TemuHari...
+      </div>
+    );
+  }
+
+  // Gate: require login when Supabase is configured
+  if (isSupabaseConfigured && !authUser) {
+    return <AuthScreen pendingJoinCode={pendingJoinBanner} />;
+  }
+
   const isSky = theme === 'sky';
   const currentUserObj = members.find((m) => m.id === activeMemberId) ?? members[0];
+  const defaultCreatorName =
+    authUser?.displayName.split(' ')[0] ?? currentUserObj?.name ?? 'Saya';
 
   const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode }> = [
     { id: 'calendar', label: 'Kalender', icon: <Calendar className="w-4 h-4" /> },
@@ -398,7 +491,7 @@ export function App() {
   if (!activeSpace) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#EEF3FF] text-slate-600 text-sm font-semibold">
-        Memuat TemuHari...
+        Menyiapkan ruang kalender kamu...
       </div>
     );
   }
@@ -411,16 +504,14 @@ export function App() {
           : 'bg-gradient-to-br from-[#F4F1EA] via-[#F8F6F0] to-[#EEF2EA]'
       }`}
     >
-      {/* Floating App Shell */}
       <div className="max-w-[1360px] mx-auto rounded-[28px] bg-white/95 backdrop-blur-md shadow-[0_20px_60px_rgba(15,23,42,0.08)] border border-white overflow-hidden flex flex-col lg:flex-row min-h-[calc(100vh-3rem)]">
         {/* Clean Left Sidebar */}
         <aside
-          className={`hidden lg:flex flex-col justify-between w-[240px] p-5 border-r shrink-0 ${
+          className={`hidden lg:flex flex-col justify-between w-[248px] p-5 border-r shrink-0 ${
             isSky ? 'border-slate-100 bg-white' : 'border-[#ECE6DA] bg-[#FCFBF8]'
           }`}
         >
           <div className="space-y-6">
-            {/* Brand: TemuHari */}
             <button
               type="button"
               onClick={() => setView('calendar')}
@@ -445,7 +536,6 @@ export function App() {
               </div>
             </button>
 
-            {/* Space Switcher */}
             <div className="space-y-2">
               <div className="flex items-center justify-between px-1">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -521,7 +611,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Navigation */}
             <div className="space-y-1">
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-1 block mb-1.5">
                 Menu
@@ -549,7 +638,7 @@ export function App() {
             </div>
           </div>
 
-          {/* Bottom Utility */}
+          {/* Bottom Account + Sync */}
           <div className="space-y-2.5 pt-4 border-t border-slate-100">
             <button
               type="button"
@@ -576,31 +665,44 @@ export function App() {
                 <MemberAvatar
                   style={currentUserObj?.avatar ?? 'initials'}
                   color={currentUserObj?.color ?? '#3B49DF'}
-                  name={currentUserObj?.name ?? 'Saya'}
+                  name={authUser?.displayName ?? currentUserObj?.name ?? 'Saya'}
                   size={30}
                 />
                 <div className="min-w-0">
                   <p className="text-xs font-semibold text-slate-800 truncate">
-                    {currentUserObj?.name ?? 'Saya'}
+                    {authUser?.displayName ?? currentUserObj?.name ?? 'Saya'}
                   </p>
-                  <p className="text-[10px] text-slate-400">Aktif</p>
+                  <p className="text-[10px] text-slate-400 truncate">
+                    {authUser?.email || 'Mode lokal'}
+                  </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setTheme(isSky ? 'matcha' : 'sky')}
-                title="Ganti tema warna"
-                className="p-2 rounded-xl bg-white hover:bg-slate-100 text-slate-600 shadow-2xs transition cursor-pointer"
-              >
-                <Palette className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTheme(isSky ? 'matcha' : 'sky')}
+                  title="Ganti tema warna"
+                  className="p-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-600 shadow-2xs transition cursor-pointer"
+                >
+                  <Palette className="w-3.5 h-3.5" />
+                </button>
+                {authUser && (
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    title="Keluar akun"
+                    className="p-1.5 rounded-xl bg-white hover:bg-rose-50 text-slate-500 hover:text-rose-600 shadow-2xs transition cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </aside>
 
         {/* Main Workspace */}
         <div className="flex-1 flex flex-col min-w-0">
-          {/* Top Header */}
           <header
             className={`px-4 sm:px-7 py-4 border-b flex flex-wrap items-center justify-between gap-3 ${
               isSky ? 'border-slate-100 bg-white/95' : 'border-[#ECE6DA] bg-[#FCFBF8]/95'
@@ -677,6 +779,17 @@ export function App() {
                 <span className="hidden sm:inline">{isSky ? 'Cobalt' : 'Sand'}</span>
               </button>
 
+              {authUser && (
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  title="Keluar akun"
+                  className="lg:hidden inline-flex items-center p-2 rounded-2xl bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 transition cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => handleOpenAddActivity()}
@@ -750,12 +863,10 @@ export function App() {
             </div>
           </div>
 
-          {/* Main Body */}
           <main className="flex-1 p-4 sm:p-6 lg:p-7 overflow-y-auto">
             {view === 'calendar' && (
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
                 <div className="xl:col-span-8 space-y-5">
-                  {/* Clean Editorial Hero Banner */}
                   <section
                     className={`relative rounded-[26px] p-5 sm:p-6 overflow-hidden flex flex-col sm:flex-row items-center justify-between gap-4 border transition-colors ${
                       isSky
@@ -782,7 +893,6 @@ export function App() {
                           'Catat jadwal harian secara rapi, lalu buat grup kapan saja untuk kolaborasi bersama.'}
                       </p>
 
-                      {/* Target Countdown + Quick Group Button */}
                       <div className="pt-1 flex flex-wrap items-center justify-center sm:justify-start gap-2">
                         {editingCountdown ? (
                           <form
@@ -868,7 +978,6 @@ export function App() {
                     </div>
                   </section>
 
-                  {/* Dynamic Member Filter Pills */}
                   {members.length > 1 && (
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-semibold text-slate-400 mr-1">
@@ -939,7 +1048,6 @@ export function App() {
                     </div>
                   )}
 
-                  {/* Calendar Grid */}
                   <CalendarGrid
                     theme={theme}
                     viewYear={viewYear}
@@ -957,7 +1065,6 @@ export function App() {
                   />
                 </div>
 
-                {/* Right Panel */}
                 <div className="xl:col-span-4">
                   <DayPanel
                     theme={theme}
@@ -1021,12 +1128,11 @@ export function App() {
             )}
           </main>
 
-          {/* Clean Footer */}
           <footer className="px-6 py-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
             <span>
               {isSupabaseConfigured
-                ? 'Terhubung ke Supabase Realtime — perubahan otomatis sinkron ke semua anggota.'
-                : 'Mode Lokal aktif — klik "Mode Lokal" di sidebar untuk panduan sinkronisasi real-time.'}
+                ? `Masuk sebagai ${authUser?.email} — tersinkron otomatis lintas perangkat.`
+                : 'Mode Lokal aktif — klik "Mode Lokal" di sidebar untuk panduan sinkronisasi.'}
             </span>
             <span className="font-medium text-slate-500">
               TemuHari • Kalender Pribadi & Bersama
@@ -1054,7 +1160,7 @@ export function App() {
       <CreateGroupModal
         open={createGroupOpen}
         theme={theme}
-        defaultCreatorName={currentUserObj?.name ?? 'Saya'}
+        defaultCreatorName={defaultCreatorName}
         onClose={() => setCreateGroupOpen(false)}
         onCreate={handleCreateGroup}
       />

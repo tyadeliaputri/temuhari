@@ -1,6 +1,7 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, SupabaseClient, User } from '@supabase/supabase-js';
 import {
   Activity,
+  AuthUser,
   AvatarStyle,
   CalendarSpace,
   MilestoneItem,
@@ -29,8 +30,8 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
   : null;
 
 const LS_DB = 'temuhari_local_db_v2';
-const LS_SAVED_SPACE_IDS = 'temuhari_saved_spaces_v1';
 const LS_MY_MEMBER_MAP = 'temuhari_my_member_map_v1';
+const LS_PENDING_JOIN = 'temuhari_pending_join_code_v1';
 
 interface LocalDB {
   spaces: CalendarSpace[];
@@ -68,21 +69,25 @@ function writeLocalDB(db: LocalDB) {
   }
 }
 
-export function getSavedSpaceIds(): string[] {
+export function savePendingJoinCode(code: string) {
   try {
-    const raw = localStorage.getItem(LS_SAVED_SPACE_IDS);
-    if (raw) return JSON.parse(raw) as string[];
+    localStorage.setItem(LS_PENDING_JOIN, code.trim().toUpperCase());
   } catch {
     // ignore
   }
-  return [];
 }
 
-export function rememberSpaceId(spaceId: string) {
-  const current = getSavedSpaceIds();
-  if (!current.includes(spaceId)) {
-    localStorage.setItem(LS_SAVED_SPACE_IDS, JSON.stringify([...current, spaceId]));
+export function consumePendingJoinCode(): string | null {
+  try {
+    const code = localStorage.getItem(LS_PENDING_JOIN);
+    if (code) {
+      localStorage.removeItem(LS_PENDING_JOIN);
+      return code;
+    }
+  } catch {
+    // ignore
   }
+  return null;
 }
 
 export function getRememberedMemberId(spaceId: string): string | null {
@@ -110,49 +115,165 @@ export function rememberMemberId(spaceId: string, memberId: string) {
 }
 
 // ======================================================
-// SPACES
+// AUTH HELPERS
 // ======================================================
 
-export async function fetchUserSpaces(): Promise<CalendarSpace[]> {
+export function mapSupabaseUser(user: User | null): AuthUser | null {
+  if (!user) return null;
+  const metaName =
+    (user.user_metadata?.full_name as string | undefined) ||
+    (user.user_metadata?.name as string | undefined) ||
+    user.email?.split('@')[0] ||
+    'Pengguna';
+  return {
+    id: user.id,
+    email: user.email ?? '',
+    displayName: metaName,
+  };
+}
+
+export async function getCurrentAuthUser(): Promise<AuthUser | null> {
+  if (!supabase) return null;
+  const { data } = await supabase.auth.getUser();
+  return mapSupabaseUser(data.user ?? null);
+}
+
+export function onAuthStateChanged(
+  callback: (user: AuthUser | null) => void
+): () => void {
+  if (!supabase) return () => {};
+  const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+    callback(mapSupabaseUser(session?.user ?? null));
+  });
+  return () => data.subscription.unsubscribe();
+}
+
+export async function signInWithGoogle(): Promise<void> {
+  if (!supabase) throw new Error('Supabase belum terhubung.');
+  const redirectTo = `${window.location.origin}${window.location.pathname}`;
+  const { error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo,
+      queryParams: {
+        prompt: 'select_account',
+      },
+    },
+  });
+  if (error) throw error;
+}
+
+export async function signInWithEmail(email: string, password: string): Promise<AuthUser> {
+  if (!supabase) throw new Error('Supabase belum terhubung.');
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error) throw error;
+  const mapped = mapSupabaseUser(data.user);
+  if (!mapped) throw new Error('Gagal masuk ke akun.');
+  return mapped;
+}
+
+export async function signUpWithEmail(params: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<{ user: AuthUser | null; needsConfirmation: boolean }> {
+  if (!supabase) throw new Error('Supabase belum terhubung.');
+  const { data, error } = await supabase.auth.signUp({
+    email: params.email.trim(),
+    password: params.password,
+    options: {
+      data: {
+        full_name: params.name.trim(),
+      },
+    },
+  });
+  if (error) throw error;
+  const mapped = mapSupabaseUser(data.user);
+  return {
+    user: mapped,
+    needsConfirmation: !data.session,
+  };
+}
+
+export async function signOutAccount(): Promise<void> {
+  if (!supabase) return;
+  await supabase.auth.signOut();
+}
+
+// ======================================================
+// SPACES (ACCOUNT-LINKED IN SUPABASE)
+// ======================================================
+
+export async function fetchUserSpaces(authUser: AuthUser | null): Promise<CalendarSpace[]> {
   if (!supabase) {
     return readLocalDB().spaces;
   }
+  if (!authUser) return [];
 
-  const savedIds = getSavedSpaceIds();
-  if (savedIds.length === 0) {
-    // First visit on Supabase: create personal space automatically
+  // Find all spaces where this logged-in user is a member
+  const { data: memberships, error: memErr } = await supabase
+    .from('space_members')
+    .select('space_id')
+    .eq('user_id', authUser.id);
+
+  if (memErr) {
+    console.error('Gagal mengambil keanggotaan ruang:', memErr);
+  }
+
+  const memberSpaceIds = Array.from(
+    new Set((memberships ?? []).map((m) => m.space_id as string))
+  );
+
+  let userSpaces: CalendarSpace[] = [];
+  if (memberSpaceIds.length > 0) {
+    const { data } = await supabase
+      .from('spaces')
+      .select('*')
+      .in('id', memberSpaceIds)
+      .order('created_at', { ascending: true });
+    userSpaces = (data ?? []) as CalendarSpace[];
+  }
+
+  // If user has no spaces yet (brand new account), auto-create their personal space!
+  if (userSpaces.length === 0) {
     const seed = buildInitialPersonalSeed();
-    const { data: createdSpace, error } = await supabase
+    const firstName = authUser.displayName.split(' ')[0] || 'Saya';
+
+    const { data: createdSpace, error: createErr } = await supabase
       .from('spaces')
       .insert([
         {
           code: seed.space.code,
-          name: seed.space.name,
-          emoji: seed.space.emoji,
+          name: 'Ruang Pribadi',
+          emoji: 'calendar',
           description: seed.space.description,
           is_personal: true,
+          owner_id: authUser.id,
           target_title: seed.space.target_title,
           target_date: seed.space.target_date,
-          cheers: seed.space.cheers,
+          cheers: 0,
         },
       ])
       .select()
       .single();
 
-    if (error || !createdSpace) {
-      console.error('Supabase fallback to local:', error);
-      return readLocalDB().spaces;
+    if (createErr || !createdSpace) {
+      console.error('Gagal membuat ruang pribadi:', createErr);
+      return [];
     }
 
     const space = createdSpace as CalendarSpace;
-    rememberSpaceId(space.id);
 
     const { data: createdMember } = await supabase
       .from('space_members')
       .insert([
         {
           space_id: space.id,
-          name: 'Saya',
+          user_id: authUser.id,
+          name: firstName,
           avatar: 'initials',
           color: '#3B49DF',
           role: 'Pemilik Ruang',
@@ -169,8 +290,20 @@ export async function fetchUserSpaces(): Promise<CalendarSpace[]> {
           label: m.label,
           emoji: m.emoji,
           description: m.description,
-          completed_by: idx === 0 ? [createdMember.id] : [],
+          completed_by: [],
           sort_order: idx,
+        }))
+      );
+      await supabase.from('activities').insert(
+        seed.activities.slice(0, 2).map((a) => ({
+          space_id: space.id,
+          title: a.title,
+          date: a.date,
+          time: a.time,
+          member_id: createdMember.id,
+          category: a.category,
+          note: a.note ?? null,
+          done: false,
         }))
       );
     }
@@ -178,16 +311,7 @@ export async function fetchUserSpaces(): Promise<CalendarSpace[]> {
     return [space];
   }
 
-  const { data, error } = await supabase
-    .from('spaces')
-    .select('*')
-    .in('id', savedIds)
-    .order('created_at', { ascending: true });
-
-  if (error || !data || data.length === 0) {
-    return readLocalDB().spaces;
-  }
-  return data as CalendarSpace[];
+  return userSpaces;
 }
 
 export interface CreateGroupPayload {
@@ -202,7 +326,8 @@ export interface CreateGroupPayload {
 }
 
 export async function createGroupSpace(
-  payload: CreateGroupPayload
+  payload: CreateGroupPayload,
+  authUser: AuthUser | null
 ): Promise<{ space: CalendarSpace; creatorMember: SpaceMember }> {
   const template =
     GROUP_TEMPLATES.find((t) => t.id === payload.templateId) ?? GROUP_TEMPLATES[0];
@@ -276,6 +401,7 @@ export async function createGroupSpace(
         emoji: payload.emoji,
         description: payload.description || template.desc,
         is_personal: false,
+        owner_id: authUser?.id ?? null,
         target_title: template.targetTitle,
         target_date: targetDate,
         cheers: 0,
@@ -286,11 +412,11 @@ export async function createGroupSpace(
 
   if (spaceErr || !spaceData) throw spaceErr ?? new Error('Gagal membuat grup');
   const space = spaceData as CalendarSpace;
-  rememberSpaceId(space.id);
 
   const memberRows = [
     {
       space_id: space.id,
+      user_id: authUser?.id ?? null,
       name: payload.creatorName,
       avatar: payload.creatorAvatar,
       color: payload.creatorColor,
@@ -300,6 +426,7 @@ export async function createGroupSpace(
       .filter((m) => m.name.trim())
       .map((m) => ({
         space_id: space.id,
+        user_id: null,
         name: m.name.trim(),
         avatar: m.avatar,
         color: m.color,
@@ -333,12 +460,15 @@ export async function createGroupSpace(
   return { space, creatorMember };
 }
 
-export async function joinGroupByCode(params: {
-  code: string;
-  memberName: string;
-  avatar: AvatarStyle;
-  color: string;
-}): Promise<{ space: CalendarSpace; member: SpaceMember }> {
+export async function joinGroupByCode(
+  params: {
+    code: string;
+    memberName: string;
+    avatar: AvatarStyle;
+    color: string;
+  },
+  authUser: AuthUser | null
+): Promise<{ space: CalendarSpace; member: SpaceMember }> {
   const cleanCode = params.code.trim().toUpperCase();
 
   if (!supabase) {
@@ -346,7 +476,7 @@ export async function joinGroupByCode(params: {
     const found = db.spaces.find((s) => s.code.toUpperCase() === cleanCode);
     if (!found) {
       throw new Error(
-        'Kode grup tidak ditemukan di browser ini. Hubungkan Supabase agar kode grup bisa dipakai lintas HP/laptop!'
+        'Kode grup tidak ditemukan di browser ini. Hubungkan Supabase agar kode grup bisa dipakai lintas perangkat.'
       );
     }
     const member: SpaceMember = {
@@ -370,17 +500,42 @@ export async function joinGroupByCode(params: {
     .maybeSingle();
 
   if (findErr || !foundSpace) {
-    throw new Error(`Kode ruang "${cleanCode}" tidak ditemukan. Cek lagi kodenya ya!`);
+    throw new Error(`Kode ruang "${cleanCode}" tidak ditemukan. Periksa kembali kodenya.`);
   }
 
   const space = foundSpace as CalendarSpace;
-  rememberSpaceId(space.id);
+
+  // Check if this logged-in user is already a member of this space!
+  if (authUser) {
+    const { data: existing } = await supabase
+      .from('space_members')
+      .select('*')
+      .eq('space_id', space.id)
+      .eq('user_id', authUser.id)
+      .maybeSingle();
+
+    if (existing) {
+      const existingMember = existing as SpaceMember;
+      rememberMemberId(space.id, existingMember.id);
+      return { space, member: existingMember };
+    }
+  }
+
+  // Ensure space is marked collaborative if someone joins it
+  if (space.is_personal) {
+    await supabase
+      .from('spaces')
+      .update({ is_personal: false })
+      .eq('id', space.id);
+    space.is_personal = false;
+  }
 
   const { data: newMember, error: memErr } = await supabase
     .from('space_members')
     .insert([
       {
         space_id: space.id,
+        user_id: authUser?.id ?? null,
         name: params.memberName.trim(),
         avatar: params.avatar,
         color: params.color,
@@ -485,7 +640,6 @@ export async function addMemberToSpace(
       created_at: new Date().toISOString(),
     };
     db.members.push(member);
-    // If adding a 2nd person to personal space, mark it collaborative automatically!
     const spaceMembers = db.members.filter((m) => m.space_id === payload.space_id);
     if (spaceMembers.length > 1) {
       db.spaces = db.spaces.map((s) =>
@@ -619,7 +773,7 @@ export async function deleteActivity(id: string): Promise<void> {
 }
 
 // ======================================================
-// FLEXIBLE MILESTONES CRUD
+// MILESTONES CRUD
 // ======================================================
 
 export async function createMilestone(
