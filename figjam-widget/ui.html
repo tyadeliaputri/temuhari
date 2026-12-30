@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      * {
+        box-sizing: border-box;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 14px;
+        padding: 14px;
+      }
+      h1 {
+        font-size: 14px;
+        margin: 0 0 4px;
+      }
+      p.sub {
+        font-size: 11px;
+        color: #64748b;
+        margin: 0 0 12px;
+        line-height: 1.45;
+      }
+      label {
+        display: block;
+        font-size: 11px;
+        font-weight: 700;
+        color: #334155;
+        margin: 10px 0 4px;
+      }
+      input {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 9px;
+        border: 1px solid #cbd5e1;
+        font-size: 12px;
+        outline: none;
+      }
+      input:focus {
+        border-color: #3b49df;
+        box-shadow: 0 0 0 2px rgba(59, 73, 223, 0.14);
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      button {
+        flex: 1;
+        padding: 9px 12px;
+        border-radius: 9px;
+        border: none;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #3b49df;
+        color: #ffffff;
+      }
+      button.primary:hover {
+        background: #313ec7;
+      }
+      button.secondary {
+        background: #e2e8f0;
+        color: #334155;
+      }
+      button.secondary:hover {
+        background: #cbd5e1;
+      }
+      .status {
+        margin-top: 10px;
+        font-size: 11px;
+        color: #64748b;
+        min-height: 14px;
+      }
+      .live-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: #ecfdf5;
+        color: #047857;
+        font-size: 11px;
+        font-weight: 700;
+        margin-bottom: 8px;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #10b981;
+      }
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- MODE 1: PENGATURAN KONEKSI -->
+    <div id="settings-view" class="card">
+      <h1>Hubungkan TemuHari ke FigJam</h1>
+      <p class="sub">
+        Isi URL Project Supabase dan Kode Ruang dari tombol <b>FigJam</b> di web TemuHari.
+      </p>
+
+      <label for="supabaseUrl">URL Supabase</label>
+      <input
+        id="supabaseUrl"
+        type="url"
+        placeholder="https://xxxx.supabase.co"
+      />
+
+      <label for="spaceCode">Kode Ruang</label>
+      <input
+        id="spaceCode"
+        type="text"
+        placeholder="TEMU-XXXX"
+        style="text-transform: uppercase"
+      />
+
+      <label for="customMetaUrl">URL meta.json (opsional, biarkan kosong jika di atas sudah diisi)</label>
+      <input
+        id="customMetaUrl"
+        type="url"
+        placeholder="https://xxxx.supabase.co/storage/v1/object/public/..."
+      />
+
+      <div class="row">
+        <button id="cancelBtn" class="secondary" type="button">Batal</button>
+        <button id="saveBtn" class="primary" type="button">Simpan & Tampilkan</button>
+      </div>
+      <div id="status" class="status"></div>
+    </div>
+
+    <!-- MODE 2: LIVE AUTO-SYNC POLLER -->
+    <div id="live-view" class="card hidden">
+      <div class="live-pill">
+        <span class="dot"></span>
+        <span>Live Auto-Sync Aktif (tiap 5 detik)</span>
+      </div>
+      <h1 id="liveTitle">TemuHari</h1>
+      <p id="liveSub" class="sub">
+        Biarkan jendela kecil ini terbuka agar perubahan dari web TemuHari otomatis muncul di board FigJam.
+      </p>
+      <div class="row">
+        <button id="refreshNowBtn" class="secondary" type="button">Refresh Sekarang</button>
+        <button id="stopLiveBtn" class="primary" type="button">Selesai</button>
+      </div>
+      <div id="liveStatus" class="status">Menunggu pembaruan...</div>
+    </div>
+
+    <script>
+      let pollTimer = null;
+      let currentMetaUrl = '';
+      let lastKnownUpdatedAt = '';
+
+      const settingsView = document.getElementById('settings-view');
+      const liveView = document.getElementById('live-view');
+      const supabaseInput = document.getElementById('supabaseUrl');
+      const codeInput = document.getElementById('spaceCode');
+      const customMetaInput = document.getElementById('customMetaUrl');
+      const statusEl = document.getElementById('status');
+      const liveStatusEl = document.getElementById('liveStatus');
+      const liveTitleEl = document.getElementById('liveTitle');
+
+      function send(msg) {
+        parent.postMessage({ pluginMessage: msg }, '*');
+      }
+
+      async function checkMetaOnce() {
+        if (!currentMetaUrl) return;
+        try {
+          const sep = currentMetaUrl.includes('?') ? '&' : '?';
+          const res = await fetch(currentMetaUrl + sep + 't=' + Date.now());
+          if (!res.ok) {
+            liveStatusEl.textContent = 'Menunggu snapshot (HTTP ' + res.status + ')...';
+            return;
+          }
+          const meta = await res.json();
+          const nowTime = new Date().toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          });
+          if (meta && meta.updatedAt && meta.updatedAt !== lastKnownUpdatedAt) {
+            lastKnownUpdatedAt = meta.updatedAt;
+            send({ type: 'live-update', meta: meta });
+            liveStatusEl.textContent = 'Diperbarui otomatis pukul ' + nowTime;
+          } else {
+            liveStatusEl.textContent = 'Tersinkron (dicek ' + nowTime + ')';
+          }
+        } catch (err) {
+          liveStatusEl.textContent = 'Gagal cek pembaruan. Akan dicoba lagi...';
+        }
+      }
+
+      function startPolling() {
+        if (pollTimer) clearInterval(pollTimer);
+        checkMetaOnce();
+        pollTimer = setInterval(checkMetaOnce, 5000);
+      }
+
+      window.onmessage = (event) => {
+        const msg = event.data && event.data.pluginMessage;
+        if (!msg) return;
+
+        if (msg.type === 'init') {
+          supabaseInput.value = msg.supabaseUrl || '';
+          codeInput.value = msg.spaceCode || '';
+          customMetaInput.value = msg.customMetaUrl || '';
+          currentMetaUrl = msg.metaUrl || '';
+          lastKnownUpdatedAt = msg.updatedAt || '';
+          liveTitleEl.textContent = msg.spaceName || 'TemuHari';
+
+          if (msg.mode === 'live') {
+            settingsView.classList.add('hidden');
+            liveView.classList.remove('hidden');
+            startPolling();
+          } else {
+            liveView.classList.add('hidden');
+            settingsView.classList.remove('hidden');
+          }
+        }
+
+        if (msg.type === 'save-result') {
+          if (!msg.ok) {
+            statusEl.textContent = 'Snapshot belum ditemukan. Pastikan SQL sudah dijalankan & klik "Kirim ke FigJam" di web.';
+          }
+        }
+      };
+
+      document.getElementById('saveBtn').onclick = () => {
+        statusEl.textContent = 'Menghubungkan ke Supabase...';
+        send({
+          type: 'save-config',
+          supabaseUrl: supabaseInput.value,
+          spaceCode: codeInput.value,
+          customMetaUrl: customMetaInput.value,
+        });
+      };
+
+      document.getElementById('cancelBtn').onclick = () => {
+        send({ type: 'close' });
+      };
+
+      document.getElementById('refreshNowBtn').onclick = () => {
+        checkMetaOnce();
+        send({ type: 'manual-refresh' });
+      };
+
+      document.getElementById('stopLiveBtn').onclick = () => {
+        if (pollTimer) clearInterval(pollTimer);
+        send({ type: 'close' });
+      };
+    </script>
+  </body>
+</html>

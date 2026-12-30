@@ -1,0 +1,15 @@
+{
+  "name": "TemuHari Live Frame",
+  "id": "1000000000000000001",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figjam"],
+  "containsWidget": true,
+  "widgetApi": "1.0.0",
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": ["https://*.supabase.co"],
+    "reasoning": "Diperlukan untuk mengambil snapshot kalender PNG dan metadata terbaru dari Supabase Storage TemuHari."
+  }
+}
