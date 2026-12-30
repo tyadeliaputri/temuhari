@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Cloud,
+  Image as ImageIcon,
   KeyRound,
   LogOut,
   Palette,
@@ -56,6 +57,13 @@ import { MilestoneBoard } from './components/MilestoneBoard';
 import { TeamOverview } from './components/TeamOverview';
 import { SupabaseGuideModal } from './components/SupabaseGuideModal';
 import { CreateGroupModal, InviteJoinModal } from './components/SpaceModals';
+import { FigJamSyncModal } from './components/FigJamSyncModal';
+import {
+  getLastFigJamSync,
+  isFigJamAutoSyncEnabled,
+  setFigJamAutoSyncEnabled,
+  uploadFigJamSnapshot,
+} from './lib/figjamSnapshot';
 import { AuthScreen } from './components/AuthScreen';
 import {
   HeroCalendarIllustration,
@@ -113,6 +121,9 @@ export function App() {
   const [inviteTab, setInviteTab] = useState<'invite' | 'join'>('invite');
   const [prefillJoinCode, setPrefillJoinCode] = useState('');
   const [guideOpen, setGuideOpen] = useState(false);
+  const [figJamOpen, setFigJamOpen] = useState(false);
+  const [figJamAutoSync, setFigJamAutoSync] = useState(false);
+  const [figJamLastSync, setFigJamLastSync] = useState<string | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
 
@@ -218,6 +229,8 @@ export function App() {
     if (!activeSpaceId) return;
     if (isSupabaseConfigured && !authUser) return;
     setMemberFilter('all');
+    setFigJamAutoSync(isFigJamAutoSyncEnabled(activeSpaceId));
+    setFigJamLastSync(getLastFigJamSync(activeSpaceId));
     loadBundle(activeSpaceId);
 
     const unsub = subscribeToSpaceRealtime(activeSpaceId, () => {
@@ -226,6 +239,44 @@ export function App() {
     });
     return unsub;
   }, [activeSpaceId, authUser, loadBundle]);
+
+  // Auto-upload PNG snapshot to Supabase Storage for FigJam when enabled (debounced 2s)
+  useEffect(() => {
+    if (!figJamAutoSync || !isSupabaseConfigured || !authUser || !activeSpace) return;
+    if (members.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      uploadFigJamSnapshot({
+        space: activeSpace,
+        members,
+        activities,
+        milestones,
+        viewYear,
+        viewMonth,
+        selectedDate,
+        theme,
+      })
+        .then((meta) => {
+          setFigJamLastSync(meta.updatedAt);
+        })
+        .catch((err) => {
+          console.warn('Auto-sync FigJam gagal:', err);
+        });
+    }, 2000);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    figJamAutoSync,
+    authUser,
+    activeSpace,
+    members,
+    activities,
+    milestones,
+    viewYear,
+    viewMonth,
+    selectedDate,
+    theme,
+  ]);
 
   const filteredActivities = useMemo(() => {
     return activities.filter((act) => {
@@ -635,6 +686,24 @@ export function App() {
                   </button>
                 );
               })}
+
+              <button
+                type="button"
+                onClick={() => setFigJamOpen(true)}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-2xl text-xs font-semibold transition cursor-pointer mt-1 border ${
+                  figJamAutoSync
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100/70'
+                    : 'bg-indigo-50/60 border-indigo-100 text-indigo-800 hover:bg-indigo-100/70'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <ImageIcon className="w-4 h-4" />
+                  Kirim ke FigJam
+                </span>
+                {figJamAutoSync && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                )}
+              </button>
             </div>
           </div>
 
@@ -757,6 +826,23 @@ export function App() {
                   </button>
                 )}
               </div>
+
+              <button
+                type="button"
+                onClick={() => setFigJamOpen(true)}
+                title="Kirim tampilan kalender ke FigJam"
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl border text-xs font-semibold transition cursor-pointer ${
+                  figJamAutoSync
+                    ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
+                    : 'bg-indigo-50/70 hover:bg-indigo-100/80 border-indigo-200/70 text-indigo-800'
+                }`}
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>FigJam</span>
+                {figJamAutoSync && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                )}
+              </button>
 
               <button
                 type="button"
@@ -1178,6 +1264,32 @@ export function App() {
       />
 
       <SupabaseGuideModal open={guideOpen} onClose={() => setGuideOpen(false)} />
+
+      <FigJamSyncModal
+        open={figJamOpen}
+        theme={theme}
+        space={activeSpace}
+        members={members}
+        activities={activities}
+        milestones={milestones}
+        viewYear={viewYear}
+        viewMonth={viewMonth}
+        selectedDate={selectedDate}
+        autoSync={figJamAutoSync}
+        lastSyncedAt={figJamLastSync}
+        onToggleAutoSync={(enabled) => {
+          setFigJamAutoSync(enabled);
+          setFigJamAutoSyncEnabled(activeSpace.id, enabled);
+          showToast(
+            enabled
+              ? 'Auto-Sync FigJam aktif'
+              : 'Auto-Sync FigJam dimatikan'
+          );
+        }}
+        onSynced={(iso) => setFigJamLastSync(iso)}
+        onClose={() => setFigJamOpen(false)}
+        onToast={showToast}
+      />
 
       {toast && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-900 text-white text-xs font-semibold shadow-xl animate-pop-in">
